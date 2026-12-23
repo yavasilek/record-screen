@@ -1,1 +1,3 @@
 - IF changing GitHub Actions triggers, draft PR checks or full pre-publication verification -> read [[.github/CI.md]]
+- IF using RecordScreen, recovering a recording or building the Windows portable application -> read [[README.md]]
+- IF checking RecordScreen version history and portable changes -> read [[RELEASES.md]]

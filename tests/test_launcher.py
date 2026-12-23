@@ -26,6 +26,8 @@ def test_launcher_help_hides_pip_satisfied_output():
     assert "usage: record-screen" in output
     assert "Запись выбранной области" in output
     assert "Requirement already satisfied" not in output
+    assert "Checking dependencies" not in output
+    assert "Creating local Python environment" not in output
 
 
 def test_launcher_uses_pythonw_for_normal_gui_startup():
@@ -34,3 +36,6 @@ def test_launcher_uses_pythonw_for_normal_gui_startup():
 
     assert "pythonw.exe" in launcher
     assert "$AppArgs.Count -eq 0" in launcher
+    assert "Get-FileHash" in launcher
+    assert "LastWriteTimeUtc" in launcher
+    assert "codex-runtimes" not in launcher

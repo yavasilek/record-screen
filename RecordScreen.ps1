@@ -7,12 +7,11 @@ $ErrorActionPreference = "Stop"
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 
-$ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $ProjectRoot
+$ProjectRoot = $PSScriptRoot
+Set-Location -LiteralPath $ProjectRoot
 
 $VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 $VenvPythonw = Join-Path $ProjectRoot ".venv\Scripts\pythonw.exe"
-$CodexPython = Join-Path $env:USERPROFILE ".cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
 
 function Invoke-BasePython {
     param(
@@ -20,64 +19,50 @@ function Invoke-BasePython {
         [string[]] $Arguments
     )
 
-    if (Test-Path $CodexPython) {
-        & $CodexPython @Arguments
-        return $LASTEXITCODE
-    }
-
-    $py = Get-Command py -ErrorAction SilentlyContinue
-    if ($py) {
-        & $py.Source -3 @Arguments
-        return $LASTEXITCODE
-    }
-
-    $python = Get-Command python -ErrorAction SilentlyContinue
+    $python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
     if ($python) {
-        & $python.Source @Arguments
-        return $LASTEXITCODE
+        & $python.Source -X utf8 -E -s @Arguments
+    } else {
+        $py = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
+        if (-not $py) {
+            throw "Python was not found. Install Python 3.11+."
+        }
+        & $py.Source -3 -X utf8 -E -s @Arguments
     }
-
-    Write-Host "Python was not found. Install Python 3.11+ or run this from Codex Desktop." -ForegroundColor Red
-    return 1
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-function Invoke-QuietCommand {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string] $FilePath,
-        [Parameter(Mandatory = $true)]
-        [string[]] $Arguments,
-        [Parameter(Mandatory = $true)]
-        [string] $FailureMessage
-    )
-
-    $output = & $FilePath @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        $output | ForEach-Object { Write-Host $_ }
-        throw $FailureMessage
+# Help does not need a virtualenv, network or a GUI.
+if ($AppArgs.Count -eq 1 -and $AppArgs[0] -in @("-h", "--help")) {
+    if (Test-Path -LiteralPath $VenvPython -PathType Leaf) {
+        & $VenvPython -X utf8 -E -s -m screen_recorder.app --help
+        exit $LASTEXITCODE
     }
-}
-
-if (-not (Test-Path $VenvPython)) {
-    Write-Host "Creating local Python environment..."
-    $code = Invoke-BasePython @("-m", "venv", ".venv")
-    if ($code -ne 0) {
-        throw "Failed to create .venv"
-    }
-}
-
-Write-Host "Checking dependencies..."
-Invoke-QuietCommand `
-    -FilePath $VenvPython `
-    -Arguments @("-m", "pip", "install", "--disable-pip-version-check", "--quiet", "-r", "requirements.txt") `
-    -FailureMessage "Failed to install dependencies"
-
-if ($AppArgs.Count -eq 0 -and (Test-Path $VenvPythonw)) {
-    Start-Process -FilePath $VenvPythonw -ArgumentList @("-m", "screen_recorder.app") -WorkingDirectory $ProjectRoot
+    Invoke-BasePython -Arguments @("-m", "screen_recorder.app", "--help")
     exit 0
 }
 
-& $VenvPython -m screen_recorder.app @AppArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "Program exited with error code $LASTEXITCODE"
+if (-not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
+    Write-Host "Creating local Python environment..."
+    Invoke-BasePython -Arguments @("-I", "-m", "venv", ".venv")
 }
+
+$Stamp = Join-Path $ProjectRoot ".venv\recordscreen-requirements.sha256"
+$RequirementsHash = (Get-FileHash -LiteralPath "requirements.txt" -Algorithm SHA256).Hash
+$Packages = Get-Item -LiteralPath ".venv\Lib\site-packages"
+if (-not (Test-Path -LiteralPath $Stamp -PathType Leaf) -or
+    ([string](Get-Content -LiteralPath $Stamp -Raw)).Trim() -ne $RequirementsHash -or
+    $Packages.LastWriteTimeUtc -gt (Get-Item -LiteralPath $Stamp).LastWriteTimeUtc) {
+    Write-Host "Checking dependencies..."
+    & $VenvPython -I -m pip install --disable-pip-version-check --quiet -r requirements.txt
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install dependencies" }
+    Set-Content -LiteralPath $Stamp -Value $RequirementsHash -Encoding Ascii
+}
+
+if ($AppArgs.Count -eq 0 -and (Test-Path -LiteralPath $VenvPythonw -PathType Leaf)) {
+    Start-Process -FilePath $VenvPythonw -ArgumentList @("-X", "utf8", "-E", "-s", "-m", "screen_recorder.app") -WorkingDirectory $ProjectRoot
+    exit 0
+}
+
+& $VenvPython -X utf8 -E -s -m screen_recorder.app @AppArgs
+exit $LASTEXITCODE

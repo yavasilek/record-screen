@@ -1,5 +1,8 @@
 name: Tests
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -10,9 +13,9 @@ on:
       - ".github/*.md"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/PULL_REQUEST_TEMPLATE/**"
-      - ".work.bvc"
-      - ".work.bvc/**"
-      - ".workgraph/**"
+      - "intent/**/*.work.bvc"
+      - "intent/index.bvc"
+      - "work/analytics-records.jsonl"
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -22,9 +25,9 @@ on:
       - ".github/*.md"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/PULL_REQUEST_TEMPLATE/**"
-      - ".work.bvc"
-      - ".work.bvc/**"
-      - ".workgraph/**"
+      - "intent/**/*.work.bvc"
+      - "intent/index.bvc"
+      - "work/analytics-records.jsonl"
   workflow_dispatch:
 
 concurrency:
@@ -49,6 +52,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v7

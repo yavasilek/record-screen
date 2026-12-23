@@ -3,84 +3,94 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProjectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+Set-Location -LiteralPath $ProjectRoot
 
-$ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-Set-Location $ProjectRoot
-
-$Version = (Get-Content -Raw "VERSION").Trim()
-if (-not $Version) {
-    throw "VERSION is empty"
+$VersionFile = Join-Path $ProjectRoot "VERSION"
+$Version = (Get-Content -Raw -LiteralPath $VersionFile).Trim()
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+    throw "Expected a numeric X.Y.Z in VERSION"
 }
 
 $VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path $VenvPython)) {
+if (-not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
     throw "Local .venv not found. Run RecordScreen.bat once before building."
 }
 
 if (-not $SkipInstall) {
-    & $VenvPython -m pip install --disable-pip-version-check --quiet -r requirements.txt
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to install runtime requirements"
-    }
-
-    & $VenvPython -m pip install --disable-pip-version-check --quiet -r requirements-dev.txt pyinstaller
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to install build requirements"
-    }
+    & $VenvPython -I -m pip install --disable-pip-version-check --quiet -r requirements.txt -r requirements-dev.txt
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install requirements" }
 }
 
-& $VenvPython -m pytest -v
-if ($LASTEXITCODE -ne 0) {
-    throw "Tests failed"
-}
+& $VenvPython -E -s -m pytest -q
+if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
 
 $ReleaseName = "RecordScreen-v$Version"
 $ReleaseRoot = Join-Path $ProjectRoot "dist\$ReleaseName"
 $WorkPath = Join-Path $ProjectRoot "build\pyinstaller"
 $SpecPath = Join-Path $ProjectRoot "build\spec"
-$VersionFile = Join-Path $ProjectRoot "VERSION"
-$FfmpegRoot = Join-Path $ProjectRoot "tools\ffmpeg"
-$FfmpegCandidate = Get-ChildItem -Path $FfmpegRoot -Recurse -Filter "ffmpeg.exe" -File -ErrorAction SilentlyContinue |
-    Sort-Object FullName |
-    Select-Object -First 1
+$StagePath = Join-Path $ProjectRoot "build\portable"
+New-Item -ItemType Directory -Force -Path $StagePath, $WorkPath, $SpecPath | Out-Null
 
-if (-not $FfmpegCandidate) {
-    throw "Local ffmpeg.exe not found. Run RecordScreen.bat once before building."
-}
+# Use exactly the same pinned executable as source mode.
+$RelativePath = & $VenvPython -E -s -c 'from screen_recorder.ffmpeg_manager import ensure_ffmpeg, PROJECT_ROOT; print(ensure_ffmpeg().relative_to(PROJECT_ROOT))'
+if ($LASTEXITCODE -ne 0) { throw "FFmpeg verification failed" }
+$FfmpegPath = Join-Path $ProjectRoot $RelativePath
+$FfmpegBinary = "$FfmpegPath;tools\ffmpeg\bin"
+$FfmpegLicense = Join-Path (Split-Path -Parent (Split-Path -Parent $FfmpegPath)) "LICENSE"
+$IconPath = Join-Path $StagePath "RecordScreen.ico"
+& $VenvPython -E -s -c 'import sys; from screen_recorder.tray import _create_icon_image; _create_icon_image().save(sys.argv[1])' $IconPath
+if ($LASTEXITCODE -ne 0) { throw "Failed to create application icon" }
 
-$FfmpegBinary = "$($FfmpegCandidate.FullName);tools\ffmpeg\bin"
-
-Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $ReleaseRoot
-New-Item -ItemType Directory -Force -Path $ReleaseRoot, $WorkPath, $SpecPath | Out-Null
-
-& $VenvPython -m PyInstaller `
+& $VenvPython -E -s -m PyInstaller `
     --noconfirm `
     --clean `
     --onefile `
+    --noupx `
     --windowed `
     --name RecordScreen `
-    --distpath $ReleaseRoot `
+    --icon $IconPath `
+    --distpath $StagePath `
     --workpath $WorkPath `
     --specpath $SpecPath `
     --add-data "$VersionFile;." `
+    --add-data "$FfmpegLicense;tools\ffmpeg" `
     --add-binary $FfmpegBinary `
+    --collect-data soundcard `
     --hidden-import soundcard.mediafoundation `
     --hidden-import cffi `
+    --exclude-module PIL.ImageMath `
+    --exclude-module PIL._imagingmath `
     record_screen_gui.py
 
-if ($LASTEXITCODE -ne 0) {
-    throw "PyInstaller build failed"
-}
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 
-$ExePath = Join-Path $ReleaseRoot "RecordScreen.exe"
-if (-not (Test-Path $ExePath)) {
+$ExePath = Join-Path $StagePath "RecordScreen.exe"
+if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     throw "Portable executable was not created"
 }
+$StagedZip = Join-Path $StagePath "$ReleaseName.zip"
+Write-Host "Testing the portable executable offline..."
+$Check = Start-Process -FilePath $ExePath -ArgumentList "--self-test" -WindowStyle Hidden -PassThru -Wait
+if ($Check.ExitCode -ne 0) {
+    throw "Portable self-test failed with exit code $($Check.ExitCode)"
+}
+Compress-Archive -LiteralPath $ExePath -DestinationPath $StagedZip -Force
 
+# Only replace build products. Rebuilding must retain recordings and settings.
+function Publish-PortableFile([string] $Source, [string] $Target) {
+    if (Test-Path -LiteralPath $Target -PathType Leaf) {
+        [System.IO.File]::Replace($Source, $Target, [NullString]::Value)
+    } else {
+        [System.IO.File]::Move($Source, $Target)
+    }
+}
+
+New-Item -ItemType Directory -Force -Path $ReleaseRoot | Out-Null
+$PublishedExe = Join-Path $ReleaseRoot "RecordScreen.exe"
 $ZipPath = Join-Path $ProjectRoot "dist\$ReleaseName.zip"
-Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
-Compress-Archive -Path $ExePath -DestinationPath $ZipPath
-
+Publish-PortableFile $ExePath $PublishedExe
+Publish-PortableFile $StagedZip $ZipPath
 Write-Host "Portable release created:"
-Write-Host $ExePath
+Write-Host $PublishedExe
 Write-Host $ZipPath

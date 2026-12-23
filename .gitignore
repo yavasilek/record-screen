@@ -10,6 +10,7 @@ dist/
 recordings/
 tools/ffmpeg/
 RecordScreen.settings.json
+RecordScreen.settings.json.*.tmp
 
 *.log
 node_modules/

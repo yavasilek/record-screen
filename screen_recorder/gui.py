@@ -2,495 +2,467 @@ from __future__ import annotations
 
 import os
 import queue
+import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Callable
 
-from .audio import AudioCaptureError, MicrophoneAccessError, verify_microphone_access, verify_system_audio_access
 from .config import RECORDINGS_DIR
 from .ffmpeg_manager import ensure_ffmpeg
-from .recorder import RecordingOptions, ScreenRecorder, build_output_path
-from .selection import Region, select_region
+from .history import Video, list_videos, validate_video
+from .hotkey import GlobalHotkey, parse_hotkey
+from .recorder import RecordingOptions, ScreenRecorder, build_output_path, h264_safe_region
+from .selection import Region, desktop_bounds, select_region
 from .settings import (
-    AppSettings,
     TRAY_BEHAVIOR_CLOSE,
     TRAY_BEHAVIOR_CLOSE_AND_MINIMIZE,
     TRAY_BEHAVIOR_MINIMIZE,
-    TRAY_BEHAVIOR_NONE,
     load_settings,
     save_settings,
 )
 from .tray import TrayController
 
-WINDOW_GEOMETRY = "980x620"
-WINDOW_MIN_WIDTH = 900
-WINDOW_MIN_HEIGHT = 580
-LEFT_PANEL_MIN_WIDTH = 560
-RECORDINGS_PANEL_MIN_WIDTH = 240
-RECORDINGS_LIST_VISIBLE_ROWS = 5
-DETAILS_TEXT_VISIBLE_ROWS = 3
-
-TRAY_BEHAVIOR_LABELS = {
-    TRAY_BEHAVIOR_NONE: "Не скрывать в трей",
-    TRAY_BEHAVIOR_CLOSE: "Скрывать по крестику",
-    TRAY_BEHAVIOR_MINIMIZE: "Скрывать при сворачивании",
-    TRAY_BEHAVIOR_CLOSE_AND_MINIMIZE: "Скрывать по крестику и при сворачивании",
-}
-TRAY_BEHAVIOR_BY_LABEL = {label: behavior for behavior, label in TRAY_BEHAVIOR_LABELS.items()}
-
 
 class RecorderStatus(Enum):
-    READY = "Готово"
+    LOADING = "Подготовка"
+    READY = "Готово к записи"
     SELECTING = "Выбор области"
+    STARTING = "Запуск записи"
     RECORDING = "Идёт запись"
-    FINALIZING = "Сохранение"
+    FINALIZING = "Сохранение MP4"
     ERROR = "Ошибка"
 
 
 @dataclass
 class GuiState:
-    status: RecorderStatus = RecorderStatus.READY
+    status: RecorderStatus = RecorderStatus.LOADING
     region: Region | None = None
-    system_audio: bool = True
-    microphone: bool = True
-    show_cursor: bool = True
-    output_path: Path | None = None
-    recording_started_at: float | None = None
-    error_details: str = ""
+    started: float | None = None
+    closing: bool = False
+    stop_requested: bool = False
+
+    @property
+    def idle(self):
+        return self.status in {RecorderStatus.READY, RecorderStatus.ERROR}
 
 
-def format_region_summary(region: Region | None) -> str:
-    if region is None:
-        return "Область не выбрана"
-    return f"{region.width} x {region.height}, координаты {region.x},{region.y}"
+def format_elapsed(seconds: int) -> str:
+    hours, rest = divmod(max(0, seconds), 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
-def recent_recordings(recordings_dir: Path = RECORDINGS_DIR, limit: int = 5) -> list[Path]:
-    if not recordings_dir.exists():
-        return []
-    files = [path for path in recordings_dir.glob("*.mp4") if path.is_file()]
-    return sorted(files, key=lambda path: (path.stat().st_mtime, path.name), reverse=True)[:limit]
+def format_region_summary(region: Region) -> str:
+    return f"{region.width} × {region.height} пикс.    ·    X {region.x}    Y {region.y}"
+
+
+def _history():
+    videos = list_videos(RECORDINGS_DIR, 40)
+    free = shutil.disk_usage(RECORDINGS_DIR if RECORDINGS_DIR.exists() else RECORDINGS_DIR.parent).free
+    return videos, free
 
 
 class RecorderGui:
-    def __init__(
-        self,
-        recorder_factory: Callable[[Path], ScreenRecorder] | None = None,
-        region_selector: Callable[[], Region | None] = select_region,
-    ) -> None:
+    def __init__(self, recorder_factory=ScreenRecorder, region_selector=None, *, root=None) -> None:
         import tkinter as tk
-        from tkinter import ttk
+        from . import view
 
-        self.tk = tk
-        self.ttk = ttk
-        self.root = tk.Tk()
-        self.root.title("Запись экрана")
-        self.root.geometry(WINDOW_GEOMETRY)
-        self.root.minsize(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
-        self.root.configure(bg="#111827")
-
+        self.ui = view
+        self.root = root if root is not None else tk.Tk()
+        self.root.withdraw()
         self.settings = load_settings()
         self.state = GuiState()
-        self.recorder_factory = recorder_factory or (lambda ffmpeg_path: ScreenRecorder(ffmpeg_path))
-        self.region_selector = region_selector
+        self.recorder_factory = recorder_factory
+        self.region_selector = region_selector or (lambda: select_region(self.root))
         self.recorder: ScreenRecorder | None = None
-        self.hotkey_registered = False
-        self.hotkey_handle: object | None = None
-        self.current_hotkey = self.settings.hotkey
-        self.hidden_to_tray = False
-        self.tray_actions: queue.Queue[str] = queue.Queue()
+        self.hotkey: GlobalHotkey | None = None
+        self.files: list[Video] = []
+        self._history_generation = 0
+        self._details = ""
+        self._elapsed = -1
+        self._destroyed = False
+        self._timers: set[str] = set()
+        self._traying = False
+        self._actions: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="record-screen")
         self.tray = TrayController(
-            on_show=lambda: self.tray_actions.put("show"),
-            on_exit=lambda: self.tray_actions.put("exit"),
+            on_show=lambda: self._actions.put("show"),
+            on_exit=lambda: self._actions.put("exit"),
+            on_stop=lambda: self._actions.put("stop"),
+            on_ready=lambda: self._actions.put("tray_ready"),
+            on_failure=lambda: self._actions.put("tray_failed"),
         )
-
-        self.status_var = tk.StringVar(value=self.state.status.value)
-        self.area_var = tk.StringVar(value=format_region_summary(None))
-        self.timer_var = tk.StringVar(value="00:00")
-        self.system_audio_var = tk.BooleanVar(value=True)
-        self.microphone_var = tk.BooleanVar(value=True)
-        self.show_cursor_var = tk.BooleanVar(value=True)
-        self.audio_status_var = tk.StringVar(value="Аудио не проверено")
-        self.last_file_var = tk.StringVar(value="Записей пока нет")
-        self.hotkey_var = tk.StringVar(value=self.settings.hotkey)
-        self.hotkey_header_var = tk.StringVar(value=f"Горячая клавиша: {self.settings.hotkey}")
-        self.tray_behavior_var = tk.StringVar(value=TRAY_BEHAVIOR_LABELS[self.settings.tray_behavior])
-
-        self._configure_style()
-        self._build_layout()
-        self._refresh_recordings()
+        self.view = view.RecorderView(self.root, self, self.settings)
         self.root.protocol("WM_DELETE_WINDOW", self.request_close)
-        self.root.bind("<Unmap>", self._handle_unmap, add="+")
+        self.root.bind("<Unmap>", self._on_minimize, add="+")
+        self.root.bind("<F5>", lambda _: self.refresh_recordings())
+        self._status(RecorderStatus.LOADING, "Подготовка FFmpeg…")
 
     def run(self) -> int:
-        self._set_status(RecorderStatus.READY, "Подготовка локального FFmpeg...")
-        try:
-            ffmpeg_path = ensure_ffmpeg()
-            self.recorder = self.recorder_factory(ffmpeg_path)
-            self._register_hotkey()
-            self._set_status(RecorderStatus.READY, "Готово")
-        except Exception as exc:
-            self._show_error(exc)
-
+        self.root.deiconify()
+        self.root.after_idle(self._initialize)
         self._tick()
         self.root.mainloop()
         return 0
 
-    def request_close(self) -> None:
+    def _later(self, delay, callback):
+        def run():
+            self._timers.discard(handle)
+            callback()
+
+        handle = self.root.after(delay, run)
+        self._timers.add(handle)
+
+    def _background(self, work, success, failure):
+        # Neither Tk nor widget variables may be touched by a worker thread.
+        result = self._workers.submit(work)
+
+        def check():
+            if not result.done():
+                self._later(50, check)
+                return
+            try:
+                value = result.result()
+            except Exception as error:
+                failure(error)
+            else:
+                success(value)
+
+        self._later(30, check)
+
+    def _initialize(self):
+        self._status(RecorderStatus.LOADING, "Подготовка FFmpeg…")
+        self.refresh_recordings()
+        self._background(ensure_ffmpeg, self._ready, self._failed)
+
+    def _ready(self, path):
+        self.recorder = self.recorder_factory(path)
+        self._status(RecorderStatus.READY, "Выберите область или нажмите «Начать запись».")
+        try:
+            self.hotkey = self._register(self.settings.hotkey)
+        except RuntimeError as error:
+            self.view.shortcut.configure(text="Клавиша недоступна", fg=self.ui.AMBER)
+            self._notice(f"{error} Доступно управление кнопками.", warning=True)
+
+    def _register(self, value):
+        return GlobalHotkey(value, lambda: self._actions.put("toggle"))
+
+    def request_close(self):
         if self.settings.tray_behavior in {TRAY_BEHAVIOR_CLOSE, TRAY_BEHAVIOR_CLOSE_AND_MINIMIZE}:
             self.hide_to_tray()
+        else:
+            self.exit_app()
+
+    def exit_app(self):
+        if self._destroyed:
             return
-        self.exit_app()
-
-    def close(self) -> None:
-        self.exit_app()
-
-    def exit_app(self) -> None:
-        try:
+        self.state.closing = True
+        if self.state.status == RecorderStatus.RECORDING:
+            self.stop_recording()
+        elif self.state.status not in {RecorderStatus.STARTING, RecorderStatus.FINALIZING, RecorderStatus.SELECTING}:
+            self._destroyed = True
             self.tray.stop()
-            self._unregister_hotkey()
-            if self.recorder is not None and self.recorder.is_recording:
-                self.recorder.stop()
-        finally:
+            if self.hotkey:
+                self.hotkey.close()
+            self._workers.shutdown(wait=False, cancel_futures=True)
+            for handle in self._timers:
+                self.root.after_cancel(handle)
+            self._timers.clear()
             self.root.destroy()
 
-    def hide_to_tray(self) -> None:
-        try:
-            self.tray.show()
-        except Exception as exc:
-            self._show_error(RuntimeError(f"Не удалось скрыть окно в трей.\n\n{exc}"))
+    def hide_to_tray(self):
+        if self._destroyed or self._traying or self.state.status == RecorderStatus.SELECTING:
             return
+        try:
+            self._traying = True
+            self.tray.show(recording=self.state.status == RecorderStatus.RECORDING)
+        except Exception as exc:
+            self._restore()
+            self._notice(f"Не удалось скрыть окно в трей. {exc}", warning=True)
 
-        self.hidden_to_tray = True
-        self.root.withdraw()
-
-    def show_from_tray(self) -> None:
-        self.hidden_to_tray = False
+    def _restore(self):
+        self._traying = False
         self.tray.hide()
         self.root.deiconify()
         self.root.lift()
-        self.root.focus_force()
 
-    def _handle_unmap(self, event: object) -> None:
-        if getattr(event, "widget", None) is not self.root or self.hidden_to_tray:
-            return
-        if self.root.state() != "iconic":
-            return
-        if self.settings.tray_behavior in {TRAY_BEHAVIOR_MINIMIZE, TRAY_BEHAVIOR_CLOSE_AND_MINIMIZE}:
-            self.root.after(0, self.hide_to_tray)
+    def _on_minimize(self, event):
+        if event.widget is self.root and self.root.state() == "iconic" and (
+            self.settings.tray_behavior in {TRAY_BEHAVIOR_MINIMIZE, TRAY_BEHAVIOR_CLOSE_AND_MINIMIZE}
+        ):
+            self.hide_to_tray()
 
-    def toggle_recording(self) -> None:
-        if self.recorder is not None and self.recorder.is_recording:
+    def toggle_recording(self):
+        if self.view.dialog is not None or self.state.closing:
+            return
+        if self.state.status in {RecorderStatus.RECORDING, RecorderStatus.STARTING}:
             self.stop_recording()
+        elif self.state.idle:
+            if self.recorder is None:
+                self._initialize()
+            else:
+                self.start_recording()
+
+    def start_recording(self):
+        if not self.state.idle or self.recorder is None:
+            return
+        if self.state.region is None:
+            self.select_area(start=True)
+            return
+        region = self.state.region
+        options = RecordingOptions(
+            show_cursor=self.view.show_cursor.get(),
+            system_audio=self.view.system_audio.get(),
+            microphone=self.view.microphone.get(),
+        )
+        self.recorder.fps = self.view.fps.get()
+        self.state.stop_requested = False
+        self._status(RecorderStatus.STARTING, "Подготовка выбранных источников…")
+        self._traying = False
+        self.tray.hide()
+        self.root.withdraw()
+        recorder = self.recorder
+        self._background(lambda: recorder.start(region, build_output_path(), options=options),
+                         self._started, self._failed)
+
+    def _started(self, _path):
+        self.state.started = time.monotonic()
+        self._elapsed = -1
+        self._status(RecorderStatus.RECORDING, "Остановите запись кнопкой или горячей клавишей.")
+        if self.state.closing or self.state.stop_requested:
+            self.stop_recording()
+            return
+        # Keep a way to stop from the taskbar even if hotkey registration failed.
+        if self.settings.tray_behavior in {TRAY_BEHAVIOR_MINIMIZE, TRAY_BEHAVIOR_CLOSE_AND_MINIMIZE}:
+            self.hide_to_tray()
         else:
-            self.start_recording()
-
-    def start_recording(self) -> None:
-        if self.recorder is None:
-            self._show_error(RuntimeError("Запись ещё не готова."))
-            return
-
-        try:
-            self._check_audio()
-            if self.state.region is None:
-                self._select_region_for_recording()
-            if self.state.region is None:
-                self._set_status(RecorderStatus.READY, "Выбор отменён")
-                return
-
-            output_path = build_output_path()
-            options = RecordingOptions(
-                show_cursor=self.show_cursor_var.get(),
-                system_audio=self.system_audio_var.get(),
-                microphone=self.microphone_var.get(),
-            )
             self.root.iconify()
-            self.recorder.start(self.state.region, output_path, options=options)
-            self.state.output_path = output_path
-            self.state.recording_started_at = time.monotonic()
-            self._set_status(RecorderStatus.RECORDING, f"Запись в файл {output_path.name}")
-            self.start_button.configure(text="Стоп", style="Danger.TButton")
-        except Exception as exc:
-            self.root.deiconify()
-            self._show_error(exc)
 
-    def stop_recording(self) -> None:
-        if self.recorder is None or not self.recorder.is_recording:
+    def stop_recording(self):
+        if self.state.status == RecorderStatus.STARTING:
+            self.state.stop_requested = True
+        elif self.state.status == RecorderStatus.RECORDING:
+            self._finish()
+
+    def _finish(self, interrupted=False):
+        self._status(RecorderStatus.FINALIZING, "Сохраняю запись. Дождитесь завершения…")
+        self.state.started = None
+        recorder = self.recorder
+
+        def finish():
+            if interrupted:
+                raise RuntimeError(recorder.poll_error() or "Запись прервалась.")
+            return recorder.stop()
+
+        self._background(finish, self._saved, self._failed)
+
+    def _saved(self, path):
+        if self.state.closing:
+            self.state.status = RecorderStatus.READY
+            self.exit_app()
             return
+        self._restore()
+        self._status(RecorderStatus.READY, f"Сохранено  ·  {path.name}")
+        self.refresh_recordings(selected=path)
 
-        self._set_status(RecorderStatus.FINALIZING, "Сохраняю MP4...")
-        self.root.update_idletasks()
-        try:
-            output_path = self.recorder.stop()
-            self.root.deiconify()
-            self.state.recording_started_at = None
-            self.start_button.configure(text="Старт", style="Accent.TButton")
-            self._set_status(RecorderStatus.READY, f"Сохранено: {output_path.name if output_path else 'запись'}")
-            self._refresh_recordings()
-        except Exception as exc:
-            self.root.deiconify()
-            self._show_error(exc)
+    def _failed(self, exc):
+        self.state.closing = False
+        self.state.started = None
+        self._restore()
+        self._status(RecorderStatus.ERROR, str(exc) or type(exc).__name__)
+        self.refresh_recordings()
 
-    def select_area(self) -> None:
-        self._select_region_for_recording()
-        self._set_status(RecorderStatus.READY, "Готово")
+    def _region(self, region: Region):
+        self.state.region = h264_safe_region(region)
+        self.view.area.configure(text=format_region_summary(self.state.region))
+        self._status(RecorderStatus.READY, "Область выбрана. При старте окно свернётся.")
 
-    def open_recordings_folder(self) -> None:
-        RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
-        os.startfile(RECORDINGS_DIR)
+    def full_screen(self):
+        if self.state.idle:
+            self._region(desktop_bounds(self.root, primary=True))
 
-    def open_selected_recording(self) -> None:
-        path = self._selected_recording()
-        if path is not None:
-            os.startfile(path)
-
-    def show_selected_recording(self) -> None:
-        path = self._selected_recording()
-        if path is not None:
-            subprocess.Popen(["explorer", "/select,", str(path)])
-
-    def _select_region_for_recording(self) -> None:
-        self._set_status(RecorderStatus.SELECTING, "Выберите область. Esc отменяет выбор.")
+    def select_area(self, start=False):
+        if not self.state.idle:
+            return
+        self._status(RecorderStatus.SELECTING, "Выберите область. Esc отменяет выбор.")
+        self._traying = False
+        self.tray.hide()
         self.root.withdraw()
         try:
             region = self.region_selector()
-        finally:
-            self.root.deiconify()
-        if region is not None:
-            self.state.region = region
-            self.area_var.set(format_region_summary(region))
-
-    def _check_audio(self) -> None:
-        checks: list[str] = []
-        if self.microphone_var.get():
-            verify_microphone_access()
-            checks.append("микрофон")
-        if self.system_audio_var.get():
-            verify_system_audio_access()
-            checks.append("системный звук")
-        self.audio_status_var.set("Аудио готово: " + ", ".join(checks) if checks else "Аудио выключено")
-
-    def _set_status(self, status: RecorderStatus, message: str | None = None) -> None:
-        self.state.status = status
-        self.status_var.set(status.value)
-        if message is not None:
-            self.details_text.configure(state="normal")
-            self.details_text.delete("1.0", "end")
-            self.details_text.insert("1.0", message)
-            self.details_text.configure(state="disabled")
-
-    def _show_error(self, error: BaseException) -> None:
-        self.state.error_details = str(error)
-        self.state.recording_started_at = None
-        self.start_button.configure(text="Старт", style="Accent.TButton")
-        self._set_status(RecorderStatus.ERROR, str(error))
-
-    def _tick(self) -> None:
-        self._handle_tray_actions()
-        if self.state.recording_started_at is not None:
-            elapsed = max(0, int(time.monotonic() - self.state.recording_started_at))
-            minutes, seconds = divmod(elapsed, 60)
-            self.timer_var.set(f"{minutes:02d}:{seconds:02d}")
+            if region is None:
+                self._status(RecorderStatus.READY, "Выбор отменён.")
+            else:
+                self._region(region)
+        except Exception as exc:
+            self._failed(exc)
+            return
+        if self.state.closing:
+            self.exit_app()
+        elif region and start:
+            self.start_recording()
         else:
-            self.timer_var.set("00:00")
+            self._restore()
 
-        if self.recorder is not None:
-            error = self.recorder.poll_error()
-            if error is not None:
-                self.root.deiconify()
-                self._show_error(RuntimeError(error))
-                self._refresh_recordings()
-        self.root.after(500, self._tick)
+    def _status(self, status, message):
+        self.state.status = status
+        recording = status == RecorderStatus.RECORDING
+        failed = status == RecorderStatus.ERROR
+        color = self.ui.RED if failed or recording else self.ui.GREEN if self.state.idle else self.ui.AMBER
+        self.view.status.configure(text=f"●   {status.value}", fg=color)
+        for control in self.view.controls:
+            self.ui.set_enabled(control, self.state.idle)
+        self.ui.set_enabled(self.view.start, self.state.idle or recording)
+        label = {
+            RecorderStatus.LOADING: "Подготовка…",
+            RecorderStatus.STARTING: "Запуск…",
+            RecorderStatus.FINALIZING: "Сохранение…",
+            RecorderStatus.RECORDING: "Остановить запись",
+        }.get(status, "Повторить подготовку" if failed and not self.recorder else "Начать запись")
+        self.view.start.configure(text=label, style="Stop.TButton" if recording else "Record.TButton")
+        self._notice(message, warning=failed)
 
-    def _handle_tray_actions(self) -> None:
-        while True:
-            try:
-                action = self.tray_actions.get_nowait()
-            except queue.Empty:
-                return
+    def _notice(self, message, warning=False):
+        self._details = message
+        self.view.message.configure(text=message.partition("\n")[0], fg=self.ui.AMBER if warning else self.ui.MUTED)
+        if warning:
+            self.view.space.pack_forget()
+            self.view.more.pack(side="right")
+        else:
+            self.view.more.pack_forget()
+            self.view.space.pack(side="right")
 
-            if action == "show":
-                self.show_from_tray()
+    def show_details(self):
+        from tkinter import messagebox
+        messagebox.showwarning("Запись экрана", self._details, parent=self.root)
+
+    def _tick(self):
+        while not self._actions.empty():
+            action = self._actions.get_nowait()
+            if action == "toggle":
+                self.toggle_recording()
+            elif action == "stop":
+                self.stop_recording()
             elif action == "exit":
                 self.exit_app()
+            elif action == "show":
+                self._restore()
+            elif action == "tray_ready" and self._traying:
+                self.root.withdraw()
+            elif action == "tray_failed" and self._traying:
+                self._restore()
+                self._notice("Трей недоступен. Окно восстановлено.", warning=True)
+            if self._destroyed:
+                return
+        if self.state.status == RecorderStatus.RECORDING:
+            if self.recorder.has_error:
+                self._finish(interrupted=True)
+            else:
+                elapsed = int(time.monotonic() - self.state.started)
+                if elapsed != self._elapsed:
+                    self._elapsed = elapsed
+                    self.view.timer.configure(text=format_elapsed(elapsed))
+                    self.root.title(f"●  {format_elapsed(elapsed)}   Запись экрана")
+        elif self._elapsed != -1:
+            self._elapsed = -1
+            self.root.title("Запись экрана")
+            self.view.timer.configure(text=format_elapsed(0))
+        self._later(100, self._tick)
 
-    def save_current_settings(self) -> None:
-        hotkey = self.hotkey_var.get().strip().lower()
-        if not hotkey:
-            self._show_error(RuntimeError("Горячая клавиша не может быть пустой."))
+    def open_settings(self):
+        if self.state.idle and self.view.dialog is None:
+            self.view.show_settings(self.settings, self._apply_settings)
+
+    def _capture_settings(self):
+        return replace(self.settings, fps=self.view.fps.get(), show_cursor=self.view.show_cursor.get(),
+                       microphone=self.view.microphone.get(), system_audio=self.view.system_audio.get())
+
+    def save_capture_options(self):
+        if not self.state.idle:
             return
-
-        tray_behavior = TRAY_BEHAVIOR_BY_LABEL.get(self.tray_behavior_var.get(), TRAY_BEHAVIOR_NONE)
-        previous_settings = self.settings
-        previous_hotkey = self.current_hotkey
-
+        updated = self._capture_settings()
+        if updated == self.settings:
+            return
         try:
-            if hotkey != self.current_hotkey:
-                self._unregister_hotkey()
-                self._register_hotkey(hotkey)
-            self.settings = AppSettings(hotkey=hotkey, tray_behavior=tray_behavior)
-            save_settings(self.settings)
-            self.hotkey_header_var.set(f"Горячая клавиша: {hotkey}")
-            self._set_status(RecorderStatus.READY, "Настройки сохранены")
-        except Exception as exc:
-            self.settings = previous_settings
-            self.hotkey_var.set(previous_hotkey)
-            self.tray_behavior_var.set(TRAY_BEHAVIOR_LABELS[previous_settings.tray_behavior])
-            self._unregister_hotkey()
+            save_settings(updated)
+            self.settings = updated
+            self._notice("Параметры записи сохранены.")
+        except OSError as error:
+            self._notice(f"Настройки действуют до выхода. Не удалось записать файл.\n{error}", warning=True)
+
+    def _apply_settings(self, hotkey, behavior):
+        value = "+".join(part.strip().lower() for part in hotkey.split("+"))
+        chord = parse_hotkey(value)
+        previous = self.hotkey
+        changed = previous is None or chord != parse_hotkey(self.settings.hotkey)
+        candidate = self._register(value) if changed else previous
+        updated = replace(self._capture_settings(), hotkey=value, tray_behavior=behavior)
+        try:
+            save_settings(updated)
+        except Exception:
+            if changed:
+                candidate.close()
+            raise
+        if changed and previous:
+            previous.close()
+        self.hotkey = candidate
+        self.settings = updated
+        self.view.shortcut.configure(text=self.ui.shortcut_label(value), fg=self.ui.MUTED)
+        self._notice("Настройки сохранены.")
+
+    def refresh_recordings(self, selected=None):
+        if selected is None:
+            selected = self._selected()
+        self._history_generation += 1
+        generation = self._history_generation
+
+        def show(result):
+            if generation != self._history_generation:
+                return
+            self.files, free = result
+            self.view.show_videos(self.files, selected)
+            self.selection_changed()
+            self.view.space.configure(text=f"Свободно  {free / 1024**3:.1f} ГБ",
+                                      fg=self.ui.AMBER if free < 1024**3 else self.ui.MUTED)
+
+        def failed(exc):
+            if generation == self._history_generation and self.state.status != RecorderStatus.ERROR:
+                self._notice(f"Нет доступа к папке записей.\n{exc}", warning=True)
+
+        self._background(_history, show, failed)
+
+    def _selected(self) -> Path | None:
+        indices = self.view.videos.selection()
+        if indices and int(indices[0]) < len(self.files):
+            return self.files[int(indices[0])].path
+        return None
+
+    def selection_changed(self):
+        path = self._selected()
+        self.view.file_name.configure(text=path.name if path else "")
+        self.view.folder.configure(text="Показать в папке" if path else "Папка записей")
+
+    def open_selected(self):
+        path = self._selected()
+        if path:
             try:
-                self._register_hotkey(previous_hotkey)
-            except Exception:
-                pass
-            self._show_error(RuntimeError(f"Не удалось применить горячую клавишу.\n\n{exc}"))
+                os.startfile(validate_video(path, RECORDINGS_DIR))
+            except OSError as exc:
+                self._notice(str(exc), warning=True)
+                self.refresh_recordings()
 
-    def _register_hotkey(self, hotkey: str | None = None) -> None:
-        if self.hotkey_registered:
-            return
-        import keyboard
-
-        self.current_hotkey = hotkey or self.current_hotkey
-        self.hotkey_handle = keyboard.add_hotkey(self.current_hotkey, lambda: self.root.after(0, self.toggle_recording))
-        self.hotkey_registered = True
-
-    def _unregister_hotkey(self) -> None:
-        if not self.hotkey_registered:
-            return
-        import keyboard
-
-        if self.hotkey_handle is not None:
-            keyboard.remove_hotkey(self.hotkey_handle)
-        else:
-            keyboard.unhook_all_hotkeys()
-        self.hotkey_handle = None
-        self.hotkey_registered = False
-
-    def _refresh_recordings(self) -> None:
-        self.recordings_list.delete(0, "end")
-        self.recording_paths = recent_recordings()
-        for path in self.recording_paths:
-            self.recordings_list.insert("end", path.name)
-        self.last_file_var.set(self.recording_paths[0].name if self.recording_paths else "Записей пока нет")
-
-    def _selected_recording(self) -> Path | None:
-        selection = self.recordings_list.curselection()
-        if not selection:
-            return self.recording_paths[0] if self.recording_paths else None
-        index = int(selection[0])
-        return self.recording_paths[index] if index < len(self.recording_paths) else None
-
-    def _configure_style(self) -> None:
-        style = self.ttk.Style(self.root)
-        style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10))
-        style.configure("App.TFrame", background="#111827")
-        style.configure("Panel.TFrame", background="#1f2937", relief="flat")
-        style.configure("Title.TLabel", background="#111827", foreground="#f9fafb", font=("Segoe UI", 18, "bold"))
-        style.configure("Muted.TLabel", background="#111827", foreground="#9ca3af")
-        style.configure("Panel.TLabel", background="#1f2937", foreground="#e5e7eb")
-        style.configure("Status.TLabel", background="#1f2937", foreground="#93c5fd", font=("Segoe UI", 12, "bold"))
-        style.configure("Timer.TLabel", background="#1f2937", foreground="#f9fafb", font=("Consolas", 26, "bold"))
-        style.configure("Accent.TButton", background="#ef4444", foreground="#ffffff", padding=(16, 8), font=("Segoe UI", 12, "bold"))
-        style.map("Accent.TButton", background=[("active", "#dc2626")])
-        style.configure("Danger.TButton", background="#991b1b", foreground="#ffffff", padding=(16, 8), font=("Segoe UI", 12, "bold"))
-        style.map("Danger.TButton", background=[("active", "#7f1d1d")])
-        style.configure("Secondary.TButton", background="#374151", foreground="#e5e7eb", padding=(10, 7))
-        style.map("Secondary.TButton", background=[("active", "#4b5563")])
-        style.configure("Toggle.TCheckbutton", background="#1f2937", foreground="#e5e7eb")
-        style.map("Toggle.TCheckbutton", background=[("active", "#1f2937")])
-
-    def _build_layout(self) -> None:
-        ttk = self.ttk
-        tk = self.tk
-
-        outer = ttk.Frame(self.root, style="App.TFrame", padding=16)
-        outer.pack(fill="both", expand=True)
-
-        header = ttk.Frame(outer, style="App.TFrame")
-        header.pack(fill="x", pady=(0, 12))
-        ttk.Label(header, text="Запись экрана", style="Title.TLabel").pack(side="left")
-        ttk.Label(header, textvariable=self.hotkey_header_var, style="Muted.TLabel").pack(side="right")
-
-        main = ttk.Frame(outer, style="App.TFrame")
-        main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=3, minsize=LEFT_PANEL_MIN_WIDTH)
-        main.columnconfigure(1, weight=1, minsize=RECORDINGS_PANEL_MIN_WIDTH)
-        main.rowconfigure(0, weight=1)
-
-        left = ttk.Frame(main, style="Panel.TFrame", padding=14)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-
-        ttk.Label(left, textvariable=self.status_var, style="Status.TLabel").pack(anchor="w")
-        ttk.Label(left, textvariable=self.timer_var, style="Timer.TLabel").pack(anchor="w", pady=(4, 10))
-
-        self.start_button = ttk.Button(left, text="Старт", style="Accent.TButton", command=self.toggle_recording)
-        self.start_button.pack(fill="x", pady=(0, 8))
-
-        area_row = ttk.Frame(left, style="Panel.TFrame")
-        area_row.pack(fill="x", pady=(4, 8))
-        ttk.Label(area_row, text="Область захвата", style="Panel.TLabel").pack(anchor="w")
-        ttk.Label(area_row, textvariable=self.area_var, style="Panel.TLabel").pack(anchor="w", pady=(2, 6))
-        ttk.Button(area_row, text="Выбрать область", style="Secondary.TButton", command=self.select_area).pack(fill="x")
-
-        toggles = ttk.Frame(left, style="Panel.TFrame")
-        toggles.pack(fill="x", pady=(6, 8))
-        for column in range(3):
-            toggles.columnconfigure(column, weight=1)
-        ttk.Checkbutton(toggles, text="Звук системы", variable=self.system_audio_var, style="Toggle.TCheckbutton").grid(row=0, column=0, sticky="w", padx=(0, 12))
-        ttk.Checkbutton(toggles, text="Микрофон", variable=self.microphone_var, style="Toggle.TCheckbutton").grid(row=0, column=1, sticky="w", padx=(0, 12))
-        ttk.Checkbutton(toggles, text="Показывать курсор", variable=self.show_cursor_var, style="Toggle.TCheckbutton").grid(row=0, column=2, sticky="w")
-        ttk.Label(left, textvariable=self.audio_status_var, style="Panel.TLabel").pack(anchor="w", pady=(2, 0))
-
-        settings = ttk.Frame(left, style="Panel.TFrame")
-        settings.pack(fill="x", pady=(10, 8))
-        settings.columnconfigure(1, weight=1)
-        ttk.Label(settings, text="Горячая клавиша", style="Panel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=(0, 6))
-        ttk.Entry(settings, textvariable=self.hotkey_var).grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(0, 6))
-        ttk.Button(settings, text="Сохранить", style="Secondary.TButton", command=self.save_current_settings).grid(row=0, column=2, sticky="ew", pady=(0, 6))
-        ttk.Label(settings, text="Трей", style="Panel.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 10))
-        self.tray_behavior_combo = ttk.Combobox(
-            settings,
-            textvariable=self.tray_behavior_var,
-            values=list(TRAY_BEHAVIOR_LABELS.values()),
-            state="readonly",
-        )
-        self.tray_behavior_combo.grid(row=1, column=1, columnspan=2, sticky="ew")
-
-        self.details_text = tk.Text(
-            left,
-            height=DETAILS_TEXT_VISIBLE_ROWS,
-            wrap="word",
-            bg="#111827",
-            fg="#d1d5db",
-            insertbackground="#f9fafb",
-            relief="flat",
-            padx=10,
-            pady=8,
-        )
-        self.details_text.pack(fill="both", expand=True, pady=(8, 0))
-        self.details_text.configure(state="disabled")
-
-        right = ttk.Frame(main, style="Panel.TFrame", padding=14)
-        right.grid(row=0, column=1, sticky="nsew")
-        ttk.Label(right, text="Последние записи", style="Status.TLabel").pack(anchor="w")
-        ttk.Label(right, textvariable=self.last_file_var, style="Panel.TLabel").pack(anchor="w", pady=(4, 8))
-
-        self.recordings_list = tk.Listbox(
-            right,
-            height=RECORDINGS_LIST_VISIBLE_ROWS,
-            width=32,
-            bg="#111827",
-            fg="#e5e7eb",
-            selectbackground="#2563eb",
-            selectforeground="#ffffff",
-            activestyle="none",
-            relief="flat",
-            highlightthickness=0,
-        )
-        self.recordings_list.pack(fill="both", expand=True, pady=(0, 10))
-
-        ttk.Button(right, text="Открыть", style="Secondary.TButton", command=self.open_selected_recording).pack(fill="x", pady=(0, 6))
-        ttk.Button(right, text="Показать в папке", style="Secondary.TButton", command=self.show_selected_recording).pack(fill="x", pady=(0, 6))
-        ttk.Button(right, text="Папка записей", style="Secondary.TButton", command=self.open_recordings_folder).pack(fill="x")
+    def open_folder(self):
+        path = self._selected()
+        try:
+            if path:
+                explorer = Path(os.environ["SystemRoot"]) / "explorer.exe"
+                subprocess.Popen([str(explorer), "/select,", str(validate_video(path, RECORDINGS_DIR))])
+            else:
+                RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+                os.startfile(RECORDINGS_DIR)
+        except OSError as exc:
+            self._notice(str(exc), warning=True)
+            self.refresh_recordings()

@@ -1,5 +1,6 @@
-keyboard>=0.13.5
-numpy>=2.0
-pillow>=10.0
-pystray>=0.19
-soundcard>=0.4.6
+numpy==2.4.6 ; python_version == '3.11'
+numpy==2.5.5 ; python_version >= '3.12'
+pillow==13.0.0
+pystray==0.19.5
+soundcard==0.4.6
+cffi==2.1.1

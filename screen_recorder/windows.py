@@ -23,14 +23,12 @@ def enable_dpi_awareness() -> bool:
         pass
 
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE)
-        return True
+        return ctypes.windll.shcore.SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) == 0
     except (AttributeError, OSError):
         pass
 
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
-        return True
+        return bool(ctypes.windll.user32.SetProcessDPIAware())
     except (AttributeError, OSError):
         return False
 
@@ -47,7 +45,9 @@ def _show_console(command: int) -> bool:
     if sys.platform != "win32":
         return False
 
-    hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+    get_console = ctypes.windll.kernel32.GetConsoleWindow
+    get_console.restype = ctypes.c_void_p
+    hwnd = get_console()
     if not hwnd:
         return False
-    return bool(ctypes.windll.user32.ShowWindow(hwnd, command))
+    return bool(ctypes.windll.user32.ShowWindow(ctypes.c_void_p(hwnd), command))

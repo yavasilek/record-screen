@@ -34,10 +34,7 @@ PROJECT_ROOT = detect_project_root()
 BUNDLE_ROOT = detect_bundle_root()
 RECORDINGS_DIR = PROJECT_ROOT / "recordings"
 TOOLS_DIR = PROJECT_ROOT / "tools"
-FFMPEG_DIR = TOOLS_DIR / "ffmpeg"
 
 HOTKEY = "ctrl+alt+shift+r"
 DEFAULT_FPS = 20
 MIN_REGION_SIZE = 20
-
-FFMPEG_DOWNLOAD_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
