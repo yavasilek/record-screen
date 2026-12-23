@@ -19,15 +19,18 @@ function Invoke-BasePython {
         [string[]] $Arguments
     )
 
-    $python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
+    # Windows PowerShell can return multiple applications when PATH has several Pythons.
+    $python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
     if ($python) {
-        & $python.Source -X utf8 -E -s @Arguments
+        & $python.Path -X utf8 -E -s @Arguments
     } else {
-        $py = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
+        $py = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
         if (-not $py) {
             throw "Python was not found. Install Python 3.11+."
         }
-        & $py.Source -3 -X utf8 -E -s @Arguments
+        & $py.Path -3 -X utf8 -E -s @Arguments
     }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
