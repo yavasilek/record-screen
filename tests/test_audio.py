@@ -156,6 +156,18 @@ def test_existing_wav_is_never_overwritten(tmp_path, devices):
     assert not devices[0].opened.is_set()
 
 
+def test_microphone_does_not_write_before_video_is_ready(tmp_path, devices):
+    capture = AudioCapture()
+    event = threading.Event()
+    paths = capture.start(tmp_path / "output.mp4", system_audio=False, video_ready=event)
+    try:
+        assert devices[1].active.wait(2)
+    finally:
+        capture.stop()
+    with wave.open(str(paths.microphone)) as stream:
+        assert stream.getnframes() == 0
+
+
 def test_mid_record_failure_reaches_poll_and_stop(tmp_path, devices):
     _, mic = devices
     mic.fail_on = 2

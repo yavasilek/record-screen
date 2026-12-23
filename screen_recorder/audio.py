@@ -110,6 +110,8 @@ class AudioCapture:
         output_path: Path,
         system_audio: bool = True,
         microphone: bool = True,
+        *,
+        video_ready: threading.Event | None = None,
     ) -> AudioCapturePaths:
         if self._stop_event.is_set():
             # A driver can finish after the previous stop timed out.
@@ -141,7 +143,7 @@ class AudioCapture:
                     continue
                 thread = threading.Thread(
                     target=self._record_device,
-                    args=(sc, path, name, path == self.paths.microphone, ready),
+                    args=(sc, path, name, path == self.paths.microphone, ready, video_ready),
                     name=name,
                     daemon=True,
                 )
@@ -186,7 +188,10 @@ class AudioCapture:
         # Never clear the stop event or mux a WAV still owned by a blocked driver.
         self._threads = [thread for thread in self._threads if thread.is_alive()]
 
-    def _record_device(self, sc, path: Path, name: str, is_mic: bool, ready: threading.Barrier) -> None:
+    def _record_device(
+        self, sc, path: Path, name: str, is_mic: bool, ready: threading.Barrier,
+        video_ready: threading.Event | None,
+    ) -> None:
         opening_mic = False
         started = False
         try:
@@ -218,6 +223,10 @@ class AudioCapture:
                     written = 0
                     while not self._stop_event.is_set():
                         block = recorder.record(numframes=block_frames)
+                        # Keep the device buffers drained while the video encoder starts.
+                        if video_ready is not None and not video_ready.is_set():
+                            self._last_block[name] = time.monotonic()
+                            continue
                         pcm = float_block_to_pcm16(block, channels=self.channels)
                         written += len(pcm)
                         if written > _MAX_WAV_BYTES:

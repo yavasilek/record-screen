@@ -120,7 +120,9 @@ class FakeAudio:
         self.paths = None
         self.stopped = False
 
-    def start(self, output, *, system_audio, microphone):
+    def start(self, output, *, system_audio, microphone, video_ready):
+        assert not video_ready.is_set()
+        self.video_ready = video_ready
         self.paths = AudioCapturePaths(
             output.with_suffix(".system.wav") if system_audio else None,
             output.with_suffix(".microphone.wav") if microphone else None,
@@ -214,9 +216,28 @@ def test_successful_mux_removes_only_session_files(recorder, tmp_path, monkeypat
     monkeypatch.setattr(subprocess, "run", mux)
     output = tmp_path / "out.mp4"
     recorder.start(REGION, output)
+    assert recorder.audio_capture.video_ready.is_set()
     assert recorder.stop() == output
     assert output.read_bytes() == b"complete"
     assert list(tmp_path.iterdir()) == [output]
+
+
+@pytest.mark.parametrize("exit_code", [1, None])
+def test_start_rejects_exit_or_timeout_before_output_is_opened(recorder, tmp_path, monkeypatch, exit_code):
+    def stalled(command, **kwargs):
+        process = FakeProcess(command, **kwargs)
+        Path(command[-1]).unlink()
+        process.returncode = exit_code
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", stalled)
+    monkeypatch.setattr("screen_recorder.recorder._START_TIMEOUT", 0)
+    with pytest.raises(RuntimeError, match="захват"):
+        recorder.start(REGION, tmp_path / "out.mp4")
+    assert recorder.process is None
+    assert recorder.audio_capture.stopped
+    assert not recorder.audio_capture.video_ready.is_set()
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("failure", ["timeout", "nonzero", "empty"])

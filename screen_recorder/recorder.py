@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+import threading
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,6 +15,7 @@ from .config import DEFAULT_FPS, RECORDINGS_DIR
 from .selection import Region
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_START_TIMEOUT = 30.0
 _FFMPEG_FLAGS = ("-n", "-hide_banner", "-nostats", "-loglevel", "error", "-xerror", "-abort_on", "empty_output")
 
 
@@ -51,6 +54,10 @@ def build_video_capture_command(
         *_FFMPEG_FLAGS,
         "-f",
         "gdigrab",
+        # The input format and rate are known. Do not buffer megabytes of
+        # frames from a small region to infer them before opening the output.
+        "-probesize",
+        "32",
         "-framerate",
         str(fps),
         "-draw_mouse",
@@ -171,9 +178,11 @@ class ScreenRecorder:
             command = build_video_capture_command(
                 self.ffmpeg_path, region, self.video_path, fps=self.fps, show_cursor=options.show_cursor
             )
+            video_ready = threading.Event()
             if options.system_audio or options.microphone:
                 self.audio_paths = self.audio_capture.start(
-                    self.video_path, system_audio=options.system_audio, microphone=options.microphone
+                    self.video_path, system_audio=options.system_audio, microphone=options.microphone,
+                    video_ready=video_ready,
                 )
             with self.log_path.open("xb") as log:
                 self.process = subprocess.Popen(
@@ -184,11 +193,32 @@ class ScreenRecorder:
                     text=True,
                     creationflags=_NO_WINDOW,
                 )
+            # Popen only confirms the process exists. With a slow launch the
+            # recorder can otherwise show several seconds before the first frame.
+            deadline = time.monotonic() + _START_TIMEOUT
+            while not self.video_path.is_file():
+                if self.process.poll() is not None:
+                    raise RuntimeError(f"Не удалось начать захват экрана.\n{_tail(self.log_path)}")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("FFmpeg не начал захват за 30 секунд.")
+                time.sleep(0.02)
+            video_ready.set()
         except (Exception, KeyboardInterrupt):
+            if self.process is not None:
+                if self.process.stdin is not None:
+                    with suppress(OSError):
+                        self.process.stdin.close()
+                if self.process.poll() is None:
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        self.process.kill()
+                        self.process.wait(timeout=3)
+                if self.process.poll() is not None:
+                    self.process = None
             if self.audio_paths is not None:
                 with suppress(Exception):
                     self.audio_capture.stop()
-            _clean_session(work_dir)
+            if self.process is None and not _has_data(self.video_path):
+                _clean_session(work_dir)
             raise
         return output_path
 
