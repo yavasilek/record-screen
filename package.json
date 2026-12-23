@@ -10,5 +10,9 @@
   "devDependencies": {
     "@work-graph/cli": "0.2.26",
     "@work-graph/mcp": "0.2.21"
+  },
+  "overrides": {
+    "zod": "4.6.6",
+    "katex": "0.18.2"
   }
 }
