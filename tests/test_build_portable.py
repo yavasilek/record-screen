@@ -1,8 +1,11 @@
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
+
+from scripts import package_portable
 
 
 BUILD_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "build_portable.ps1"
@@ -16,10 +19,10 @@ def test_build_script_creates_versioned_onefile_release_with_bundled_ffmpeg():
     assert "requirements-dev.txt" in script
     assert "record_screen_gui.py" in script
     assert "--onefile" in script
-    assert script.index("--self-test") < script.index("Compress-Archive")
+    assert script.index("--self-test") < script.index("package_portable.py")
     assert "--add-binary $FfmpegBinary" in script
     assert 'Join-Path $ReleaseRoot "RecordScreen.exe"' in script
-    assert "Compress-Archive -LiteralPath $ExePath" in script
+    assert '"package_portable.py") $ExePath $StagedZip' in script
     assert "--icon $IconPath" in script
     assert "--noupx" in script
     assert "--collect-data soundcard" in script
@@ -28,6 +31,29 @@ def test_build_script_creates_versioned_onefile_release_with_bundled_ffmpeg():
     assert "ensure_ffmpeg()" in script
     assert "Get-ChildItem" not in script
     assert "Remove-Item" not in script
+
+
+def test_staging_zip_retries_a_transient_lock_and_includes_only_exe(tmp_path, monkeypatch):
+    source = tmp_path / "RecordScreen.exe"
+    source.write_bytes(b"checked")
+    (tmp_path / "settings.json").touch()
+    target = tmp_path / "staging.zip"
+    original = zipfile.ZipFile.write
+    attempts = []
+
+    def write(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise PermissionError("busy")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "write", write)
+    monkeypatch.setattr(package_portable.time, "sleep", lambda _: None)
+    package_portable.package(source, target)
+    assert len(attempts) == 2
+    with zipfile.ZipFile(target) as archive:
+        assert archive.namelist() == [source.name]
+        assert archive.read(source.name) == source.read_bytes()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell")

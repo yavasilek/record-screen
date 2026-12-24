@@ -72,10 +72,13 @@ if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
 $StagedZip = Join-Path $StagePath "$ReleaseName.zip"
 Write-Host "Testing the portable executable offline..."
 $Check = Start-Process -FilePath $ExePath -ArgumentList "--self-test" -WindowStyle Hidden -PassThru -Wait
-if ($Check.ExitCode -ne 0) {
-    throw "Portable self-test failed with exit code $($Check.ExitCode)"
+$CheckCode = $Check.ExitCode
+$Check.Dispose()
+if ($CheckCode -ne 0) {
+    throw "Portable self-test failed with exit code $CheckCode"
 }
-Compress-Archive -LiteralPath $ExePath -DestinationPath $StagedZip -Force
+& $VenvPython -I (Join-Path $PSScriptRoot "package_portable.py") $ExePath $StagedZip
+if ($LASTEXITCODE -ne 0) { throw "Portable archive verification failed" }
 
 # Only replace build products. Rebuilding must retain recordings and settings.
 function Publish-PortableFile([string] $Source, [string] $Target) {
